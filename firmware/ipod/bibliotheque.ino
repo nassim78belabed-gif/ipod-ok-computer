@@ -169,16 +169,43 @@ void diagnosticTags(const String &chemin) {
   log("Resultat : titre=" + m.titre + " | artiste=" + m.artiste + " | album=" + m.album + " | piste=" + String(m.piste));
 }
 
+// duree en secondes d'apres la 1re trame MPEG : en-tete Xing/Info s'il existe, sinon taille / debit (0 = inconnue)
+uint16_t dureeMp3(File &f) {
+  static uint8_t tr[1500];
+  uint8_t h[10];
+  f.seek(0);
+  if (f.read(h, 10) != 10) return 0;
+  uint32_t debut = !memcmp(h, "ID3", 3) ? 10 + synchsafe(h + 6) : 0;
+  f.seek(debut);
+  int lu = f.read(tr, sizeof(tr));
+  int i = 0;
+  while (i + 4 < lu && !(tr[i] == 0xFF && (tr[i + 1] & 0xE0) == 0xE0)) i++;
+  if (i + 4 >= lu) return 0;
+  static const int debitsV1[] = {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0};
+  static const int freqs[] = {44100, 48000, 32000, 0};
+  bool mpeg1 = (tr[i + 1] & 0x18) == 0x18, mono = (tr[i + 3] >> 6) == 3;
+  int debit = debitsV1[tr[i + 2] >> 4], freq = freqs[(tr[i + 2] >> 2) & 3];
+  if (!mpeg1) freq /= 2;
+  int x = i + (mpeg1 ? (mono ? 21 : 36) : (mono ? 13 : 21));
+  if (freq && x + 12 < lu && (!memcmp(tr + x, "Xing", 4) || !memcmp(tr + x, "Info", 4)) && (tr[x + 7] & 1))
+    return (uint64_t)be32(tr + x + 8) * (mpeg1 ? 1152 : 576) / freq;
+  return debit ? (uint64_t)(f.size() - debut) * 8 / (debit * 1000) : 0;
+}
+
 // lit les tags d'un MP3 ; sans tag : titre = nom du fichier, artiste = nom du dossier
 Morceau analyser(const String &chemin) {
   Morceau m;
   m.chemin = chemin;
   m.piste = 0;
   m.apic = 0;
+  m.taille = 0;
+  m.duree = 0;
   File f = SD.open(chemin);
   if (f) {
+    m.taille = f.size();
     lireId3v2(f, m);
     lireId3v1(f, m);
+    m.duree = dureeMp3(f);
     f.close();
   }
   if (m.titre.isEmpty()) {
@@ -193,6 +220,58 @@ Morceau analyser(const String &chemin) {
   return m;
 }
 
+// --- Cache de la bibliotheque : sur la SD, pour demarrer sans relire les tags ---
+// une ligne par morceau, champs separes par des tabulations ; un fichier neuf ou de taille differente est relu
+#define CACHE_BIBLIO  "/biblio.cache"
+#define CACHE_VERSION "ipod-cache 1"
+bool biblioModifiee = false;
+static std::map<String, Morceau> cacheBiblio;
+
+String champCache(String s) {
+  s.replace('\t', ' '); s.replace('\n', ' '); s.replace('\r', ' ');
+  return s;
+}
+
+void lireCacheBiblio() {
+  cacheBiblio.clear();
+  File f = SD.open(CACHE_BIBLIO);
+  if (!f) return;
+  String l = f.readStringUntil('\n'); l.trim();
+  if (l != CACHE_VERSION) { f.close(); return; }
+  while (f.available()) {
+    l = f.readStringUntil('\n');
+    String c[8];
+    int debut = 0, n = 0;
+    while (n < 8) {
+      int fin = l.indexOf('\t', debut);
+      if (fin < 0) fin = l.length();
+      c[n++] = l.substring(debut, fin);
+      if (fin >= (int)l.length()) break;
+      debut = fin + 1;
+    }
+    if (n < 8) continue;   // ligne tronquee : le fichier sera relu
+    Morceau m;
+    m.chemin = c[0]; m.taille = c[1].toInt(); m.titre = c[2]; m.artiste = c[3]; m.album = c[4];
+    m.piste = c[5].toInt(); m.apic = c[6].toInt(); m.duree = c[7].toInt();
+    cacheBiblio[m.chemin] = m;
+  }
+  f.close();
+}
+
+void sauverBiblio() {
+  biblioModifiee = false;
+  SD.remove(CACHE_BIBLIO);
+  File f = SD.open(CACHE_BIBLIO, FILE_WRITE);
+  if (!f) { log("Cache bibliotheque : ecriture impossible"); return; }
+  f.println(CACHE_VERSION);
+  for (auto &m : biblio) {
+    f.print(m.chemin + "\t" + m.taille + "\t" + champCache(m.titre) + "\t" + champCache(m.artiste) + "\t" + champCache(m.album) +
+            "\t" + m.piste + "\t" + m.apic + "\t" + m.duree + "\n");
+  }
+  f.close();
+  log("Cache bibliotheque ecrit (" + String(biblio.size()) + " morceaux)");
+}
+
 void parcourir(const String &dossier) {
   File dir = SD.open(dossier);
   if (!dir) return;
@@ -201,10 +280,13 @@ void parcourir(const String &dossier) {
     String chemin = dossier + "/" + f.name();
     bool estDossier = f.isDirectory();
     String nom = f.name(); nom.toLowerCase();
+    uint32_t taille = f.size();
     f.close();
     if (estDossier) parcourir(chemin);
     else if (nom.endsWith(".mp3") && !nom.startsWith("._")) {   // "._xxx" = fichiers caches du Mac
-      biblio.push_back(analyser(chemin));
+      auto c = cacheBiblio.find(chemin);
+      if (c != cacheBiblio.end() && c->second.taille == taille) biblio.push_back(c->second);
+      else { biblio.push_back(analyser(chemin)); biblioModifiee = true; }
       if (biblio.size() % 10 == 0) afficherChargement(biblio.size());
     }
     f = dir.openNextFile();
@@ -214,8 +296,12 @@ void parcourir(const String &dossier) {
 void chargerBibliotheque() {
   biblio.clear();
   uint32_t t0 = millis();
+  lireCacheBiblio();
   parcourir("/Music");
+  if (cacheBiblio.size() != biblio.size()) biblioModifiee = true;   // des fichiers ont ete supprimes
+  cacheBiblio.clear();
   log(String(biblio.size()) + " morceaux lus en " + String(millis() - t0) + " ms");
+  if (biblioModifiee) sauverBiblio();
 }
 
 // --- Listes triees pour les menus ---
@@ -250,6 +336,46 @@ std::vector<String> listeAlbums(const String &artiste, std::vector<String> *arti
     if (artistesAlbums) artistesAlbums->push_back(a.second);
   }
   return noms;
+}
+
+// --- Playlists : fichiers .m3u dans /Playlists ---
+#define DOSSIER_PLAYLISTS "/Playlists"
+
+std::vector<String> listePlaylists() {
+  std::vector<String> r;
+  File dir = SD.open(DOSSIER_PLAYLISTS);
+  if (!dir) return r;
+  File f = dir.openNextFile();
+  while (f) {
+    String nom = f.name();
+    String bas = nom; bas.toLowerCase();
+    if (!f.isDirectory() && bas.endsWith(".m3u") && !bas.startsWith("._")) r.push_back(nom.substring(0, nom.length() - 4));
+    f.close();
+    f = dir.openNextFile();
+  }
+  std::sort(r.begin(), r.end(), avant);
+  return r;
+}
+
+// morceaux de la playlist, dans l'ordre du fichier ; chaque ligne est un chemin (complet, ou la fin d'un chemin de /Music)
+std::vector<int> lirePlaylist(const String &nom) {
+  std::vector<int> r;
+  File f = SD.open(String(DOSSIER_PLAYLISTS) + "/" + nom + ".m3u");
+  if (!f) return r;
+  while (f.available()) {
+    String l = f.readStringUntil('\n'); l.trim();
+    if (l.startsWith("\xEF\xBB\xBF")) l.remove(0, 3);   // BOM des fichiers UTF-8 de Windows
+    if (!l.length() || l[0] == '#') continue;
+    l.replace('\\', '/');
+    while (l.startsWith("../") || l.startsWith("./")) l.remove(0, l.indexOf('/') + 1);
+    String fin = l[0] == '/' ? l : "/" + l;
+    int trouve = -1;
+    for (int i = 0; i < (int)biblio.size() && trouve < 0; i++) if (biblio[i].chemin.endsWith(fin)) trouve = i;
+    if (trouve >= 0) r.push_back(trouve);
+    else log("Playlist " + nom + " : introuvable " + l);
+  }
+  f.close();
+  return r;
 }
 
 // indices des morceaux filtres : dans un album, ordre des pistes ; sinon ordre alphabetique

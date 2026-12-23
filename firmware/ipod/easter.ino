@@ -163,6 +163,7 @@ void easterLecture() {
   eStatiqueFait = false;
   eScroll = 0;
   eTape = 0; eTapeDebut = millis(); eCurseur = false;
+  defilementDepart();
   if (eBadge.length() && eStyle != "mac" && eStyle != "tracker") {   // autocollant a droite de la pochette
     int w = eBadge.length() * 6 + 10, x = 236 - w, y = 44;
     uint16_t fond = eBadge == "INEDIT" ? eAccent : eGris;
@@ -176,12 +177,7 @@ void easterLecture() {
 }
 
 void titreDecale(int dx, uint16_t couleur) {
-  String t = ajuster(morceauCourant().titre, 19);
-  tft.fillRect(0, 186, 240, 18, eFond);
-  tft.setTextSize(2);
-  tft.setTextColor(couleur, eFond);
-  tft.setCursor((240 - t.length() * 12) / 2 + dx, 186);
-  tft.print(t);
+  dessinerTitreLecture(dx, couleur);
 }
 
 void envoyerBande() {
@@ -845,6 +841,7 @@ void majEaster() {
   majRayure();
   if (eFondAnime == "courants") majFondCourants();
   majBarreEau();
+  if (!eRayActif && eGuerison < 0 && !eGlitchActif) majTitreLecture();
   if (!eEffet.length() || t - eDernier < 50) return;
   eDernier = t;
   majBande();

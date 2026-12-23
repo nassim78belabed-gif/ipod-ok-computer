@@ -11,6 +11,7 @@
 //   partout             : VOL+ / VOL- = volume
 // Moniteur serie : memes touches que les boutons (m, p, <, >, +, -), P = PLAY maintenu,
 //                  f = saut a 10 s de la fin (test), w = couper/rallumer le WiFi, t = baisser la puissance WiFi
+//                  S<n> = afficher un ecran de demonstration, C = capture de l'image en memoire (outils/capture.py)
 
 #include <SPI.h>
 #include <WiFi.h>
@@ -18,12 +19,19 @@
 #include <algorithm>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ILI9341.h>
+#include <Fonts/FreeSans9pt7b.h>
+#include <Fonts/FreeSansBold9pt7b.h>
+#include <Fonts/FreeSansBold12pt7b.h>
 #include <TJpg_Decoder.h>
+#include <Preferences.h>
+#include <map>
 #include "src/ESP32-audioI2S/Audio.h"   // copie patchee de la librairie (voir src/ESP32-audioI2S/LISEZMOI.md)
 #include "ipod.h"
 
 Audio audio;
 Adafruit_ILI9341 tft(&SPI, TFT_DC, TFT_CS, TFT_RST);
+GFXcanvas16 *toile = nullptr;     // image de l'ecran preparee en PSRAM (barre du haut, listes, Cover Flow)
+uint16_t *pochetteDest = nullptr; // != nullptr : la pochette est ecrite dans cette image, pas a l'ecran (Cover Flow)
 SemaphoreHandle_t verrouAudio;   // l'objet audio est utilise par 2 taches : une seule a la fois
 
 std::vector<Morceau> biblio;
@@ -33,8 +41,15 @@ std::vector<int> lignesIdx;       // E_MORCEAUX : indice du morceau de chaque li
 std::vector<String> lignesArtiste;// E_ALBUMS : artiste de chaque album
 
 std::vector<int> fileLecture;     // morceaux a jouer (la liste d'ou on a lance la lecture)
+std::vector<int> fileOrigine;     // la meme, dans l'ordre d'origine (mode aleatoire)
 int posFile = -1;                 // position dans fileLecture (-1 = rien)
 bool enPause = false;
+
+// Reglages gardes en memoire flash (survivent a un redemarrage et a un televersement)
+Preferences prefs;
+bool aleatoire = false;
+int repetition = REP_TOUT;
+uint32_t sauverReglagesA = 0;     // != 0 : a ecrire a cet instant (on attend la fin des appuis)
 
 // rempli par la tache audio (callback), lu par la boucle principale
 volatile bool finMorceau = false;
@@ -120,7 +135,71 @@ void volume(int delta) {
   audio.setVolume(constrain(audio.getVolume() + delta, 0, VOLUME_MAX));
   deverrouiller();
   log("Volume " + String(audio.getVolume()) + "/" + String(VOLUME_MAX));
+  sauverReglagesA = millis() + 3000;
   if (pile.back().type == E_LECTURE) majVolume();
+  else if (pile.back().type == E_REGLAGES) { construireLignes(); dessinerLigne(0); }
+}
+
+// ------------------------------------------------------------------ File de lecture, aleatoire, repetition
+// remet la file dans l'ordre choisi ; le morceau en cours reste en cours
+void rangerFile() {
+  int courant = posFile >= 0 && posFile < (int)fileLecture.size() ? fileLecture[posFile] : -1;
+  fileLecture = fileOrigine;
+  if (aleatoire) {
+    for (int i = fileLecture.size() - 1; i > 0; i--) std::swap(fileLecture[i], fileLecture[random(i + 1)]);
+    auto it = std::find(fileLecture.begin(), fileLecture.end(), courant);
+    if (it != fileLecture.end()) std::swap(*it, fileLecture[0]);   // le morceau en cours passe en tete
+  }
+  if (courant >= 0) posFile = std::find(fileLecture.begin(), fileLecture.end(), courant) - fileLecture.begin();
+}
+
+// nouvelle file (la liste affichee) : pos = morceau choisi
+void lancerFile(const std::vector<int> &liste, int pos) {
+  fileOrigine = fileLecture = liste;
+  posFile = pos;
+  rangerFile();
+  jouer(posFile);
+}
+
+// arrete la lecture et oublie le morceau en cours (fin de la liste, fichier remplace, bibliotheque relue)
+void arreterLecture() {
+  log("Lecture arretee");
+  verrouiller();
+  audio.stopSong();
+  deverrouiller();
+  finMorceau = false;
+  posFile = -1;
+  enPause = false;
+  eStyle = eBarre = "";
+  if (pile.back().type == E_LECTURE) retour(false);
+  else dessinerEntete();
+}
+
+void morceauSuivantAuto() {
+  if (repetition == REP_UNE) jouer(posFile);
+  else if (repetition == REP_NON && posFile + 1 >= (int)fileLecture.size()) arreterLecture();
+  else jouer(posFile + 1);
+}
+
+void chargerReglages() {
+  prefs.begin("ipod", true);
+  aleatoire = prefs.getBool("aleatoire", false);
+  repetition = prefs.getUChar("repetition", REP_TOUT);
+  audio.setVolume(prefs.getUChar("volume", VOLUME_DEPART));
+  prefs.end();
+}
+
+void sauverReglages() {
+  sauverReglagesA = 0;
+  verrouiller();
+  int v = audio.getVolume();
+  deverrouiller();
+  prefs.begin("ipod", false);
+  prefs.putBool("aleatoire", aleatoire);
+  prefs.putUChar("repetition", repetition);
+  prefs.putUChar("volume", v);
+  prefs.end();
+  log("Reglages sauves");
 }
 
 // ------------------------------------------------------------------ Navigation
@@ -129,18 +208,36 @@ void construireLignes() {
   lignes.clear(); lignesIdx.clear(); lignesArtiste.clear();
   switch (e.type) {
     case E_MENU:
-      lignes = {"Artistes", "Albums", "Morceaux", "Lecture en cours", "Transfert MP3", "A propos"};
+      lignes = {"Artistes", "Albums", "Cover Flow", "Morceaux", "Playlists", "Lecture en cours", "Transfert MP3", "Reglages", "A propos"};
       break;
     case E_ARTISTES:
       lignes = listeArtistes();
       break;
-    case E_ALBUMS:
+    case E_ALBUMS: case E_COVERFLOW:
       lignes = listeAlbums(e.artiste, &lignesArtiste);
       break;
-    case E_MORCEAUX:
-      lignesIdx = listeMorceaux(e.artiste, e.album);
-      for (int i : lignesIdx) lignes.push_back(biblio[i].titre);
+    case E_PLAYLISTS:
+      lignes = listePlaylists();
       break;
+    case E_MORCEAUX: {
+      lignesIdx = e.playlist.length() ? lirePlaylist(e.playlist) : listeMorceaux(e.artiste, e.album);
+      bool avecArtiste = e.album.isEmpty() && e.artiste.isEmpty();   // toute la bibliotheque ou une playlist
+      for (int i : lignesIdx) {
+        String l = biblio[i].titre + (avecArtiste ? " - " + biblio[i].artiste : String(""));
+        if (biblio[i].duree) l += "\t" + minSec(biblio[i].duree);    // \t : la suite est calee a droite
+        lignes.push_back(l);
+      }
+      break;
+    }
+    case E_REGLAGES: {
+      verrouiller();
+      int v = audio.getVolume();
+      deverrouiller();
+      static const char *reps[] = {"Non", "Une", "Toutes"};
+      lignes = {"Volume\t" + String(v) + " / " + String(VOLUME_MAX), String("Aleatoire\t") + (aleatoire ? "Oui" : "Non"),
+                String("Repetition\t") + reps[repetition]};
+      break;
+    }
     case E_TRANSFERT:
       if (!webActif) { lignes = {"Demarrage du WiFi..."}; break; }
       lignes = {"1. WiFi du telephone :", "  " + reseauWeb, "2. Page :", "  http://" + adresseWeb,
@@ -156,7 +253,7 @@ void ouvrir(TypeEcran type, const String &titre, const String &artiste, const St
   e.type = type; e.titre = titre; e.artiste = artiste; e.album = album;
   pile.push_back(e);
   construireLignes();
-  dessinerEcran();
+  dessinerEcran(1);
 }
 
 void retour(bool jusquAuMenu) {
@@ -165,7 +262,7 @@ void retour(bool jusquAuMenu) {
   if (jusquAuMenu) pile.resize(1);
   else pile.pop_back();
   construireLignes();
-  dessinerEcran();
+  dessinerEcran(-1);
 }
 
 void deplacer(int delta) {
@@ -175,8 +272,11 @@ void deplacer(int delta) {
   int avant = e.sel, hautAvant = e.haut;
   e.sel = constrain(e.sel + delta, 0, n - 1);
   if (e.sel == avant) return;
+  if (e.type == E_COVERFLOW) { dessinerEntete(); dessinerCoverFlow(); return; }
   if (e.sel < e.haut) e.haut = e.sel;
   if (e.sel >= e.haut + LIGNES_VISIBLES) e.haut = e.sel - LIGNES_VISIBLES + 1;
+  dessinerEntete();                           // le compteur "3 / 12" change
+  defilementDepart();
   if (e.haut != hautAvant) dessinerListe();   // la liste a defile : tout redessiner
   else { dessinerLigne(avant); dessinerLigne(e.sel); }
 }
@@ -187,28 +287,45 @@ void valider() {
   String choix = lignes[e.sel];
   switch (e.type) {
     case E_MENU:
-      if (e.sel == 0) ouvrir(E_ARTISTES, "Artistes", "", "");
-      else if (e.sel == 1) ouvrir(E_ALBUMS, "Albums", "", "");
-      else if (e.sel == 2) ouvrir(E_MORCEAUX, "Morceaux", "", "");
-      else if (e.sel == 3) { if (posFile >= 0) ouvrir(E_LECTURE, "Lecture en cours", "", ""); }
-      else if (e.sel == 4) entrerTransfert();
+      if (choix == "Artistes") ouvrir(E_ARTISTES, choix, "", "");
+      else if (choix == "Albums") ouvrir(E_ALBUMS, choix, "", "");
+      else if (choix == "Cover Flow") ouvrir(E_COVERFLOW, choix, "", "");
+      else if (choix == "Morceaux") ouvrir(E_MORCEAUX, choix, "", "");
+      else if (choix == "Playlists") ouvrir(E_PLAYLISTS, choix, "", "");
+      else if (choix == "Lecture en cours") { if (posFile >= 0) ouvrir(E_LECTURE, "En lecture", "", ""); }
+      else if (choix == "Transfert MP3") entrerTransfert();
+      else if (choix == "Reglages") ouvrir(E_REGLAGES, choix, "", "");
       else ouvrir(E_APROPOS, "A propos", "", "");
       break;
     case E_ARTISTES:
       ouvrir(E_ALBUMS, choix, choix, "");
       break;
-    case E_ALBUMS:
+    case E_ALBUMS: case E_COVERFLOW:
       ouvrir(E_MORCEAUX, choix, lignesArtiste[e.sel], choix);
       break;
-    case E_MORCEAUX: {
-      int sel = e.sel;   // e ne sera plus valide une fois la pile agrandie
-      fileLecture = lignesIdx;
-      Ecran l;
-      l.type = E_LECTURE; l.titre = "Lecture en cours";
-      pile.push_back(l);
-      jouer(sel);        // dessine l'ecran Lecture en cours
+    case E_PLAYLISTS: {
+      Ecran p;
+      p.type = E_MORCEAUX; p.titre = choix; p.playlist = choix;
+      pile.push_back(p);
+      construireLignes();
+      dessinerEcran(1);
       break;
     }
+    case E_MORCEAUX: {
+      int sel = e.sel;   // e ne sera plus valide une fois la pile agrandie
+      Ecran l;
+      l.type = E_LECTURE; l.titre = "En lecture";
+      pile.push_back(l);
+      lancerFile(lignesIdx, sel);   // dessine l'ecran Lecture en cours
+      break;
+    }
+    case E_REGLAGES:
+      if (e.sel == 1) { aleatoire = !aleatoire; rangerFile(); }
+      else if (e.sel == 2) repetition = (repetition + 1) % 3;
+      else break;
+      sauverReglagesA = millis() + 3000;
+      { int sel = e.sel; construireLignes(); dessinerLigne(sel); }
+      break;
     case E_LECTURE: case E_TRANSFERT: case E_APROPOS:
       break;
   }
@@ -259,7 +376,7 @@ void initBoutons() {
     pinMode(b.broche, INPUT_PULLUP);
     b.etat = b.lecture = (digitalRead(b.broche) == LOW);
     b.changement = millis();
-    b.longFait = true;   // un bouton deja appuye au demarrage ne declenche rien
+    b.longFait = true;   // un bouton deja appuye au demarrage ne declenche rien (debut reste a 0 : pas de repetition)
   }
 }
 
@@ -281,7 +398,7 @@ void lireBoutons() {
       b.longFait = true; b.dernierRepete = t;
       action(b.code, G_LONG);
       action(b.code, G_REPETE);
-    } else if (b.etat && b.longFait && t - b.dernierRepete >= REPETITION_MS && t - b.debut >= APPUI_LONG_MS) {
+    } else if (b.etat && b.longFait && b.debut && t - b.dernierRepete >= REPETITION_MS && t - b.debut >= APPUI_LONG_MS) {
       b.dernierRepete = t;
       action(b.code, G_REPETE);
     }
@@ -325,10 +442,13 @@ void lireSerie() {
       String chemin = Serial.readStringUntil('\n'); chemin.trim();
       diagnosticTags(chemin);
     } else if (c == 'r') {   // relit la bibliotheque (apres des suppressions)
-      verrouiller();
-      audio.stopSong();
-      deverrouiller();
+      arreterLecture();
+      if (pile.back().type == E_TRANSFERT) sortirTransfert();
+      fileLecture.clear(); fileOrigine.clear();   // les indices des morceaux changent
       chargerBibliotheque();
+      pile.resize(1);
+      construireLignes();
+      dessinerEcran();
     } else if (c == 'R') {
       log("Redemarrage");
       delay(100);
@@ -341,6 +461,10 @@ void lireSerie() {
       audio.setAudioPlayTime(s);
       deverrouiller();
       log("Saut a " + String(s) + " s");
+    } else if (c == 'S') {   // S<n> : ecran de demonstration (voir demoEcran)
+      demoEcran(Serial.readStringUntil('\n').toInt());
+    } else if (c == 'C') {   // capture de l'image en memoire (lue par outils/capture.py)
+      envoyerCapture();
     } else if (c == 'P') action('p', G_LONG);
     else if (c == 'f') {
       verrouiller();
@@ -386,13 +510,13 @@ void setup() {
     while (true) delay(1000);
   }
   afficherChargement(0);
+  if (!SD.exists("/Music")) SD.mkdir("/Music");   // carte neuve : elle se remplit par le menu Transfert MP3
   chargerBibliotheque();
-  if (biblio.empty()) { afficherErreur("Aucun MP3 dans /Music"); while (true) delay(1000); }
 
   verrouAudio = xSemaphoreCreateMutex();
   Audio::audio_info_callback = infoAudio;
   audio.setPinout(I2S_BCK, I2S_LRCK, I2S_DIN);
-  audio.setVolume(VOLUME_DEPART);
+  chargerReglages();
   xTaskCreatePinnedToCore(tacheAudio, "audio", 8192, nullptr, 2, nullptr, 1);
 #if TELECOMMANDE_WEB
   initWeb();   // tests : WiFi allume des le demarrage
@@ -407,9 +531,12 @@ void loop() {
   lireBoutons();
   lireSerie();
   if (webActif) boucleWeb();
-  if (finMorceau) { finMorceau = false; jouer(posFile + 1); }
+  if (finMorceau) { finMorceau = false; morceauSuivantAuto(); }
+  if (sauverReglagesA && (int32_t)(millis() - sauverReglagesA) >= 0) sauverReglages();
 
-  if (pile.back().type == E_LECTURE) {
+  if (pile.back().type == E_COVERFLOW) preparerCoverFlow();
+  else if (pile.back().type != E_LECTURE) majDefilement();
+  else if (posFile >= 0) {
     if (pochetteNouvelle) {   // deja affichee si la pochette etait connue par les tags
       pochetteNouvelle = false;
       if (!morceauCourant().apic) dessinerPochette();

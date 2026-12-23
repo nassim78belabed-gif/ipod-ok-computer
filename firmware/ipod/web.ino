@@ -23,7 +23,7 @@ String adresseWeb, reseauWeb;
 File fichierEnvoi;
 String resultatEnvoi;
 const char *CHEMIN_ENVOI = "/Music/_envoi.tmp";
-bool envoiEaster = false;   // l'envoi en cours est un easter.txt (ecrit directement dans le dossier ?d=...)
+bool envoiEaster = false;   // l'envoi en cours est un easter.txt, .bmp ou .m3u (range dans le dossier ?d=...)
 String cheminEaster;
 
 #include "page_web.h"   // la page HTML
@@ -153,12 +153,12 @@ void apiCommande() {
 void apiJouer() {
   int i = serveur.arg("i").toInt();
   if (i < 0 || i >= (int)biblio.size()) { serveur.send(400, "text/plain", "indice invalide"); return; }
-  fileLecture = listeMorceaux(biblio[i].artiste, biblio[i].album);
-  int pos = std::find(fileLecture.begin(), fileLecture.end(), i) - fileLecture.begin();
+  std::vector<int> liste = listeMorceaux(biblio[i].artiste, biblio[i].album);
+  int pos = std::find(liste.begin(), liste.end(), i) - liste.begin();
   Ecran l;
-  l.type = E_LECTURE; l.titre = "Lecture en cours";
+  l.type = E_LECTURE; l.titre = "En lecture";
   if (pile.back().type != E_LECTURE) pile.push_back(l);
-  jouer(pos);
+  lancerFile(liste, pos);
   apiEtat();
 }
 
@@ -187,33 +187,34 @@ void gererEnvoi() {
   if (e.status == UPLOAD_FILE_START) {
     String nom = e.filename; nom.toLowerCase();
     resultatEnvoi = "";
-    envoiEaster = (nom == "easter.txt" || nom.endsWith(".bmp"));   // fichiers ecrits directement dans le dossier ?d=...
-    if (envoiEaster) {   // /api/envoi?d=/Music/<artiste>/<album> (easter.txt) ou ?d=/spidey (images .bmp)
+    envoiEaster = (nom == "easter.txt" || nom.endsWith(".bmp") || nom.endsWith(".m3u"));   // fichiers ranges dans le dossier ?d=...
+    if (envoiEaster) {   // ?d=/Music/<artiste>/<album> (easter.txt), ?d=/spidey (images .bmp) ou ?d=/Playlists (.m3u)
       String d = serveur.arg("d");
-      if ((!d.startsWith("/Music/") && d != "/spidey") || d.indexOf("..") >= 0) { resultatEnvoi = "refuse : dossier ?d= invalide"; return; }
-      if (d == "/spidey") SD.mkdir(d);
+      if ((!d.startsWith("/Music/") && d != "/spidey" && d != "/Playlists") || d.indexOf("..") >= 0) { resultatEnvoi = "refuse : dossier ?d= invalide"; return; }
+      if (d == "/spidey" || d == "/Playlists") SD.mkdir(d);
       cheminEaster = d + "/" + nomPropre(e.filename);
     } else if (!nom.endsWith(".mp3")) { resultatEnvoi = "refuse : pas un .mp3"; return; }
-    if (envoiEaster) SD.remove(cheminEaster); else SD.remove(CHEMIN_ENVOI);
-    fichierEnvoi = SD.open(envoiEaster ? cheminEaster : String(CHEMIN_ENVOI), FILE_WRITE);
+    SD.remove(CHEMIN_ENVOI);
+    fichierEnvoi = SD.open(CHEMIN_ENVOI, FILE_WRITE);   // l'ancien fichier n'est remplace qu'une fois l'envoi complet
     if (!fichierEnvoi) resultatEnvoi = "erreur : ecriture SD impossible";
     else log("Envoi : " + e.filename);
   } else if (e.status == UPLOAD_FILE_WRITE) {
     if (fichierEnvoi && fichierEnvoi.write(e.buf, e.currentSize) != e.currentSize) {
       resultatEnvoi = "erreur : SD pleine ?";
       fichierEnvoi.close();
+      SD.remove(CHEMIN_ENVOI);
     }
   } else if (e.status == UPLOAD_FILE_END) {
     if (!fichierEnvoi) return;
     fichierEnvoi.close();
-    if (envoiEaster) {   // pas de rangement : le fichier est deja a sa place
-      if (resultatEnvoi.length()) { SD.remove(cheminEaster); return; }
+    if (envoiEaster) {
+      SD.remove(cheminEaster);
+      if (!SD.rename(CHEMIN_ENVOI, cheminEaster)) { resultatEnvoi = "erreur : rangement impossible (dossier absent ?)"; return; }
       resultatEnvoi = "ok";
       eCharge = false;   // sera relu au prochain morceau
       log("Easter envoye : " + cheminEaster);
       return;
     }
-    if (resultatEnvoi.length()) { SD.remove(CHEMIN_ENVOI); return; }
     // range le fichier dans /Music/<artiste>/<album>/ d'apres ses tags
     Morceau m = analyser(CHEMIN_ENVOI);
     String artiste = m.artiste == "Artiste inconnu" ? "Divers" : nomPropre(m.artiste);
@@ -224,6 +225,7 @@ void gererEnvoi() {
       SD.mkdir(dossier);
     }
     String dest = dossier + "/" + nomPropre(e.filename);
+    if (posFile >= 0 && morceauCourant().chemin.equalsIgnoreCase(dest)) arreterLecture();   // en pause, il serait relu apres son effacement
     bool remplace = SD.exists(dest);
     if (remplace) SD.remove(dest);
     if (!SD.rename(CHEMIN_ENVOI, dest)) { resultatEnvoi = "erreur : rangement impossible"; return; }
@@ -237,6 +239,7 @@ void gererEnvoi() {
     }
     resultatEnvoi = "ok";
     nbRecus++;
+    biblioModifiee = true;
     log("Envoi termine : " + dest + " (" + String(e.totalSize / 1024) + " Ko)");
     if (pile.back().type != E_LECTURE) { construireLignes(); reinitEcran(); }
   } else if (e.status == UPLOAD_FILE_ABORTED) {
@@ -304,5 +307,6 @@ void sortirTransfert() {
   webActif = false;
   log("WiFi coupe");
 #endif
+  if (biblioModifiee) sauverBiblio();
   initEcran();     // l'ecran sera redessine par retour()
 }

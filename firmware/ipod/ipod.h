@@ -26,6 +26,11 @@
 #define VOLUME_DEPART 16   // volume au demarrage
 #define VOLUME_MAX    19   // sur 21 : au-dessus, la sortie du DAC sature (gresillements)
 
+// Repetition (menu Reglages)
+#define REP_NON  0
+#define REP_UNE  1
+#define REP_TOUT 2
+
 // Web : 0 = version finale (WiFi seulement dans le menu "Transfert MP3", page = envoi de MP3)
 //       1 = tests (WiFi allume en permanence, page = telecommande + bibliotheque + envoi)
 // Sur breadboard, le WiFi fait des bips dans le son et peut blanchir l'ecran (pics de courant sur le 3,3 V)
@@ -41,18 +46,29 @@ struct Morceau {
   String chemin, titre, artiste, album;
   uint16_t piste;
   uint32_t apic;   // position de la pochette integree (cadre APIC), 0 = aucune
+  uint32_t taille; // taille du fichier : si elle change, les tags sont relus (cache de la bibliotheque)
+  uint16_t duree;  // en secondes, 0 = inconnue
 };
 
 // Les ecrans de l'interface, empiles comme sur un iPod (MENU = retour)
-enum TypeEcran { E_MENU, E_ARTISTES, E_ALBUMS, E_MORCEAUX, E_LECTURE, E_TRANSFERT, E_APROPOS };
+enum TypeEcran { E_MENU, E_ARTISTES, E_ALBUMS, E_MORCEAUX, E_LECTURE, E_TRANSFERT, E_APROPOS, E_REGLAGES, E_COVERFLOW, E_PLAYLISTS };
 
 struct Ecran {
   TypeEcran type;
   String artiste, album;   // filtres (vides = tout)
+  String playlist;         // E_MORCEAUX : nom de la playlist (vide = bibliotheque)
   String titre;            // texte de la barre du haut
   int sel = 0;             // ligne selectionnee
   int haut = 0;            // premiere ligne visible
 };
+
+// Polices de l'interface et hauteur de la zone sous la barre du haut
+#define POLICE_LISTE  (&FreeSans9pt7b)
+#define POLICE_GRAS   (&FreeSansBold9pt7b)
+#define POLICE_TITRE  (&FreeSansBold12pt7b)
+#define HAUT_CORPS    (320 - HAUT_ENTETE)
+
+void dessinerEcran(int sens = 0);   // sens : 1 = on entre, -1 = retour, 0 = sans transition
 
 // Evenements des boutons
 enum Geste { G_APPUI, G_REPETE, G_COURT, G_LONG };
@@ -61,11 +77,14 @@ enum Geste { G_APPUI, G_REPETE, G_COURT, G_LONG };
 std::vector<String> listeArtistes();
 std::vector<String> listeAlbums(const String &artiste, std::vector<String> *artistesAlbums);
 std::vector<int> listeMorceaux(const String &artiste, const String &album);
+std::vector<String> listePlaylists();
+std::vector<int> lirePlaylist(const String &nom);
 Morceau &morceauCourant();
 String cheminPochetteSD(const Morceau &m);
 extern String adresseWeb, reseauWeb;   // definis dans web.ino
 extern bool webActif;
 extern int nbRecus;
+extern bool biblioModifiee;            // defini dans bibliotheque.ino : le cache est a reecrire
 
 // zone de la pochette sur l'ecran Lecture en cours
 #define POCHETTE_X   50

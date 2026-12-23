@@ -56,12 +56,15 @@ La V2 (molette cliquable iPod 4G à la place des boutons) ajoute le prix de la m
 
 Validées sur breadboard (firmware `firmware/ipod/`) :
 - **Menus** Artistes / Albums / Morceaux, écran **Lecture en cours** (pochette, progression, volume), enchaînement des morceaux, pause, précédent / suivant, avance rapide.
+- **Cover Flow** (3 pochettes), **playlists** `.m3u` (dossier `/Playlists` de la SD) et **réglages** gardés en mémoire (volume, aléatoire, répétition).
+- **Affichage** : image préparée en PSRAM, seules les zones modifiées partent à l'écran ; transitions entre les listes, titres longs qui défilent.
+- **Démarrage rapide** : bibliothèque gardée en cache sur la SD.
 - **Pochettes** : image intégrée au MP3, `/covers/<album>.jpg|.bmp`, `cover.jpg` / `folder.jpg` du dossier ; les JPG sont redimensionnés pour remplir le cadre.
 - **Transfert MP3 par WiFi** : menu « Transfert MP3 », envoi de plusieurs MP3 d'un coup depuis un téléphone ou un PC, rangement automatique dans `/Music/<artiste>/<album>/` d'après les tags. Le WiFi n'est allumé que dans ce menu.
 - **Easter eggs par album** : thème de couleurs, messages sur certaines pistes (fixes, défilants, « glitch ») et code secret aux boutons, décrits dans un fichier `easter.txt` par album (voir le dossier `easter/`).
 - **Commandes série** : mêmes actions que les boutons (`m p < > + -`) et maintenance de la SD (liste, suppression, diagnostic des tags), via `outils/serie.py`.
 
-Volume limité à 19/21 (au-delà, la sortie du DAC sature) ; départ à 16.
+Volume limité à 19/21 (au-delà, la sortie du DAC sature) ; 16 au tout premier démarrage, puis dernier volume utilisé.
 
 ## Difficultés rencontrées
 
@@ -95,6 +98,16 @@ Rétroéclairage de l'écran sur 3V3 direct. Détails et contraintes : [hardware
 
 ![Boîtier](hardware/boitier_v1/preview_iso.png)
 
+## Prototype soudé
+
+Essai de placement sur plaque à pastilles, rien n'est encore soudé (le placement a changé depuis, voir [hardware/prototype_plaque](hardware/prototype_plaque)).
+
+![Essai de placement sur la plaque](hardware/prototype_plaque/photo_essai_placement.jpg)
+
+| DAC CJMCU-5102 | Dos de l'écran et lecteur SD |
+|---|---|
+| ![DAC](hardware/prototype_plaque/photo_dac.jpg) | ![Dos de l'écran](hardware/prototype_plaque/photo_dos_ecran.jpg) |
+
 ## Avancement
 
 | Étape | État |
@@ -108,7 +121,10 @@ Rétroéclairage de l'écran sur 3V3 direct. Détails et contraintes : [hardware
 | 5. Interface iPod : Artistes, Albums, Morceaux, Lecture en cours, volume | ✅ firmware `firmware/ipod/` |
 | 6. Transfert MP3 par WiFi | ✅ validé (25 MP3, ~0,3 Mo/s) |
 | Easter eggs par album | ✅ essayés sur la carte |
-| Améliorations d'interface (moteur d'affichage en PSRAM, polices, Cover Flow, playlists…) | ⏳ prévues |
+| Interface refaite (affichage en PSRAM, polices, Cover Flow, réglages) | ✅ vérifiée sur la carte |
+| Playlists `.m3u` | ⏳ codées, pas encore essayées avec une vraie playlist |
+| Corrections de décembre 2026 (carte SD vide, envoi WiFi raté, relecture de la bibliothèque…) | ⏳ compilées, pas encore essayées sur la carte |
+| Prototype soudé sur plaque à pastilles | ⏳ placement et câblage dessinés, rien de soudé |
 | PCB : support DAC 11 broches, alimentation, découplage, pistes I2S courtes | ⏳ corrections à faire avant fabrication |
 | V1 sur batterie (LiPo YL 603450, chargeur, mesure de tension) | ⏳ à ajouter au PCB |
 | V2 : molette cliquable iPod 4G | ⏳ plus tard |
@@ -147,7 +163,7 @@ Remplacer `CDCOnBoot=default` par `CDCOnBoot=cdc` pour activer le CDC.
 
 ## Firmware
 
-`firmware/ipod/` : `ipod.ino` (navigation, audio, boutons), `bibliotheque.ino` (tags ID3), `ecran.ino` (affichage), `easter.ino` (easter eggs), `web.ino` + `page_web.h` (WiFi, transfert), `ipod.h` (réglages).
+`firmware/ipod/` : `ipod.ino` (navigation, audio, boutons), `bibliotheque.ino` (tags ID3, cache, playlists), `ecran.ino` (affichage), `coverflow.ino` (Cover Flow), `easter.ino` (easter eggs), `web.ino` + `page_web.h` (WiFi, transfert), `ipod.h` (réglages).
 
 ## Sketches de test
 
@@ -180,11 +196,12 @@ ipod-ok-computer/
 │   ├── ipod/          # Firmware principal
 │   └── tests/         # Sketches de test (un dossier par sketch)
 ├── easter/            # Modèles de fichiers easter.txt (un par album) + aperçus
-├── outils/            # Scripts : commandes série, encodage de CD, journal série
+├── outils/            # Scripts : commandes série, captures d'écran, encodage de CD, contrôle des PCB
 ├── hardware/
 │   ├── wiring.md      # Brochage et contraintes
 │   ├── pcb_v_final1/  # PCB actuel : carte logique + carte boutons (KiCad, gerbers, générateurs)
 │   │   └── CONNEXIONS.md  # Liste des connexions (tient lieu de schéma)
+│   ├── prototype_plaque/  # Prototype soudé : placement et câblage (images + scripts)
 │   ├── boitier_v1/    # Boîtier provisoire (STEP/STL, script CadQuery gen_case.py)
 │   └── archives/      # Anciennes versions (v7, v8, breakout clickwheel), référence uniquement
 └── LICENSE
